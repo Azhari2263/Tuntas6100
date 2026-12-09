@@ -67,7 +67,7 @@ function generateSuratTugasDocument(payload, nomorData) {
   const body = doc.getBody();
 
   // Substitusi Variabel / Placeholder Standar pada Template
-  populateDocumentVariables(body, payload, nomorData);
+  const varResult = populateDocumentVariables(body, payload, nomorData);
 
   // Bersihkan pemformatan tebal (bold) yang tidak perlu pada naskah
   cleanUpStrayBold(body);
@@ -75,7 +75,7 @@ function generateSuratTugasDocument(payload, nomorData) {
   if (isSingle) {
     applySinglePersonLayout(body, payload.pegawaiList[0]);
   } else {
-    applyCollectivePersonLayout(body, payload.pegawaiList, payload);
+    applyCollectivePersonLayout(body, payload.pegawaiList, payload, varResult);
   }
 
   // Tangani Konsiderans Menimbang b (opsional toggle)
@@ -268,7 +268,7 @@ function populateDocumentVariables(body, payload, nomorData) {
   body.replaceText("nomor[ \\t\u00A0]{2,}", "nomor ");
   body.replaceText("NOMOR[ \\t\u00A0]{2,}", "NOMOR ");
 
-  // Uraian Kegiatan "Untuk" & Tanggal Kegiatan
+  // Uraian Kegiatan "Untuk", Tanggal Kegiatan & Target Kegiatan (Lampiran)
   let rawTujuan = payload.tujuanTugas ? payload.tujuanTugas.trim().replace(/\s+/g, " ") : "";
   let cleanTujuan = rawTujuan
     .replace(/^Mengikuti\s+(Kegiatan\s+)?/i, "")
@@ -277,6 +277,9 @@ function populateDocumentVariables(body, payload, nomorData) {
   if (!cleanTujuan) cleanTujuan = rawTujuan.replace(/\.+$/, "").trim();
 
   const tglKeg = (payload.tglKeg || payload.tanggalKegiatan || "").trim().replace(/\s+/g, " ");
+  const targetKegiatan = (payload.targetKegiatan && payload.targetKegiatan.trim() !== "")
+    ? payload.targetKegiatan.trim().replace(/\s+/g, " ")
+    : cleanTujuan;
 
   body.replaceText("<<Untuk>>", cleanTujuan);
   body.replaceText("<<untuk>>", cleanTujuan);
@@ -288,10 +291,85 @@ function populateDocumentVariables(body, payload, nomorData) {
     body.replaceText("<<tglkeg>>", tglKeg);
     body.replaceText("<<tgl_keg>>", tglKeg);
   } else {
-    // Fallback: gunakan tanggal penetapan agar tidak meninggalkan placeholder literal
-    body.replaceText("<<tglkeg>>", tanggal);
-    body.replaceText("<<tgl_keg>>", tanggal);
+    // Informasi tanggal sudah tercantum pada Nama / Uraian Kegiatan;
+    // bersihkan frasa sisa "pada tanggal <<tglkeg>>" bila masih ada di template
+    body.replaceText("[ \\t\u00A0]*[Pp]ada[ \\t\u00A0]+[Tt]anggal[ \\t\u00A0]+<<tgl_?[Kk]eg>>", "");
+    body.replaceText("<<tglkeg>>", "");
+    body.replaceText("<<tgl_keg>>", "");
   }
+
+  const hasTargetKegiatanPlaceholder = replaceAndCenterTargetKegiatan(body, targetKegiatan);
+
+  return {
+    cleanTujuan: cleanTujuan,
+    targetKegiatan: targetKegiatan,
+    hasTargetKegiatanPlaceholder: hasTargetKegiatanPlaceholder
+  };
+}
+
+/**
+ * Mengganti placeholder <<targetkegiatan>> dan mengatur perataan teks paragraf terkait menjadi CENTER.
+ * Mengembalikan true jika placeholder ditemukan pada template.
+ */
+function replaceAndCenterTargetKegiatan(body, targetKegiatan) {
+  if (!body) return false;
+  const patterns = [
+    "<<\\s*[Tt]arget[\\s_]*[Kk]egiatan\\s*>>",
+    "<<\\s*TARGET[\\s_]*KEGIATAN\\s*>>",
+    "\\[TARGET_KEGIATAN\\]",
+    "\\{\\{TARGET_KEGIATAN\\}\\}"
+  ];
+  const replacement = targetKegiatan || "";
+  let foundAny = false;
+
+  for (let i = 0; i < patterns.length; i++) {
+    const pat = patterns[i];
+    let safety = 0;
+    let found = body.findText(pat);
+    while (found && safety < 20) {
+      safety++;
+      foundAny = true;
+      try {
+        const textEl = found.getElement().asText();
+        const startOffset = found.getStartOffset();
+        const endOffset = found.getEndOffsetInclusive();
+
+        let parent = textEl.getParent();
+        while (parent &&
+               parent.getType() !== DocumentApp.ElementType.PARAGRAPH &&
+               parent.getType() !== DocumentApp.ElementType.LIST_ITEM) {
+          parent = parent.getParent();
+        }
+
+        if (parent && parent.getType() === DocumentApp.ElementType.PARAGRAPH) {
+          const p = parent.asParagraph();
+          p.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+          p.setIndentStart(0);
+          p.setIndentFirstLine(0);
+          p.setIndentEnd(0);
+          const pParent = p.getParent();
+          if (pParent && pParent.getType() === DocumentApp.ElementType.TABLE_CELL) {
+            pParent.asTableCell().setVerticalAlignment(DocumentApp.VerticalAlignment.CENTER);
+          }
+        }
+
+        textEl.deleteText(startOffset, endOffset);
+        if (replacement !== "") {
+          textEl.insertText(startOffset, replacement);
+        }
+      } catch (eTarget) {
+        Logger.log("Peringatan replaceAndCenterTargetKegiatan: " + eTarget);
+        break;
+      }
+
+      if (replacement.toLowerCase().indexOf("target") !== -1 && replacement.indexOf("<<") !== -1) {
+        break;
+      }
+      found = body.findText(pat);
+    }
+  }
+
+  return foundAny;
 }
 
 /**
@@ -335,7 +413,7 @@ function applySinglePersonLayout(body, person) {
  * Menangani Layout Surat Tugas Kolektif (Banyak Orang)
  * Mendukung template dengan tabel terpisah maupun tabel gabungan (Template Surtug.docx bawaan)
  */
-function applyCollectivePersonLayout(body, pegawaiList, payload) {
+function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
   // Template Baru <<...>>
   body.replaceText("<<Nama\\s*Penerima>>", "(terlampir)");
   body.replaceText("<<nama\\s*penerima>>", "(terlampir)");
@@ -464,6 +542,79 @@ function applyCollectivePersonLayout(body, pegawaiList, payload) {
     while (endDataIndex < (hasSigRow ? sigRowIndex : lampiranTable.getNumRows())) {
       lampiranTable.removeRow(endDataIndex);
       if (hasSigRow) sigRowIndex--;
+    }
+  }
+
+  // Pastikan judul "Daftar Peserta <<targetkegiatan>>" tampil rata tengah di atas tabel lampiran
+  // apabila template master Google Docs belum memuat placeholder <<targetkegiatan>>
+  if (lampiranTable) {
+    const hasPlaceholder = varResult && varResult.hasTargetKegiatanPlaceholder;
+    const targetKegiatanText = (varResult && varResult.targetKegiatan) ||
+      (payload && payload.tujuanTugas
+        ? payload.tujuanTugas.trim().replace(/\s+/g, " ").replace(/^Mengikuti\s+(Kegiatan\s+)?/i, "").replace(/\.+$/, "").trim()
+        : "");
+
+    if (!hasPlaceholder && targetKegiatanText !== "") {
+      try {
+        const tableIdx = body.getChildIndex(lampiranTable);
+        let existingDaftarPeserta = false;
+
+        for (let r = 0; r < headerRowIndex; r++) {
+          const rTxt = getRowText(lampiranTable.getRow(r)).trim();
+          if (/^Daftar\s+Peserta\b/i.test(rTxt)) {
+            existingDaftarPeserta = true;
+            break;
+          }
+        }
+
+        if (!existingDaftarPeserta) {
+          const emptyAbove = [];
+          for (let u = tableIdx - 1; u >= 0; u--) {
+            const el = body.getChild(u);
+            if (el.getType() !== DocumentApp.ElementType.PARAGRAPH) break;
+            const p = el.asParagraph();
+            const pTxt = p.getText().trim();
+            if (pTxt === "") {
+              emptyAbove.push(p);
+            } else {
+              if (/^Daftar\s+Peserta\b/i.test(pTxt)) {
+                p.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+                p.setIndentStart(0).setIndentFirstLine(0).setIndentEnd(0);
+                existingDaftarPeserta = true;
+              }
+              break;
+            }
+          }
+
+          if (!existingDaftarPeserta) {
+            let targetPara = null;
+            if (emptyAbove.length >= 2) {
+              targetPara = emptyAbove[1];
+              try { targetPara.clear(); } catch (eClr) {}
+              targetPara.setText("Daftar Peserta " + targetKegiatanText);
+            } else if (emptyAbove.length === 1) {
+              targetPara = body.insertParagraph(tableIdx - 1, "Daftar Peserta " + targetKegiatanText);
+            } else {
+              targetPara = body.insertParagraph(tableIdx, "Daftar Peserta " + targetKegiatanText);
+            }
+
+            if (targetPara) {
+              targetPara.setFontFamily("Bookman Old Style")
+                        .setFontSize(12)
+                        .setBold(false)
+                        .setAlignment(DocumentApp.HorizontalAlignment.CENTER)
+                        .setIndentStart(0)
+                        .setIndentFirstLine(0)
+                        .setIndentEnd(0)
+                        .setSpacingBefore(emptyAbove.length === 0 ? 6 : 0)
+                        .setSpacingAfter(emptyAbove.length === 0 ? 6 : 0)
+                        .setLineSpacing(1.15);
+            }
+          }
+        }
+      } catch (eDaftar) {
+        Logger.log("Peringatan penyisipan Daftar Peserta: " + eDaftar);
+      }
     }
   }
 
@@ -1085,8 +1236,9 @@ function cleanUpStrayBold(body) {
       const t = tables[i];
       const tText = getTableText(t);
       // Hanya proses tabel konsiderans & penugasan, jangan sentuh baris header tabel lampiran
-      if (tText.indexOf("Menimbang") !== -1 || tText.indexOf("Mengingat") !== -1 || 
-          tText.indexOf("Kepada") !== -1 || tText.indexOf("Untuk") !== -1) {
+      const isLampiranTbl = tText.indexOf("Peran") !== -1 && (tText.indexOf("Nama") !== -1 || tText.indexOf("NIP") !== -1 || tText.indexOf("Pangkat") !== -1);
+      if (!isLampiranTbl && (tText.indexOf("Menimbang") !== -1 || tText.indexOf("Mengingat") !== -1 || 
+          tText.indexOf("Kepada") !== -1 || tText.indexOf("Untuk") !== -1)) {
         for (let r = 0; r < t.getNumRows(); r++) {
           const row = t.getRow(r);
           for (let c = 0; c < row.getNumCells(); c++) {
@@ -1152,10 +1304,11 @@ function normalizeNarrativeWhitespace(body) {
     for (let tIdx = 0; tIdx < tables.length; tIdx++) {
       const t = tables[tIdx];
       const tText = getTableText(t);
+      const isLampiranTbl = tText.indexOf("Peran") !== -1 && (tText.indexOf("Nama") !== -1 || tText.indexOf("NIP") !== -1 || tText.indexOf("Pangkat") !== -1);
       const isMenimbangTable = tText.indexOf("Menimbang") !== -1 || tText.indexOf("merujuk surat dari") !== -1;
       const isUntukTable = tText.indexOf("Untuk") !== -1 && tText.indexOf("Mengikuti Kegiatan") !== -1;
 
-      if (!isMenimbangTable && !isUntukTable) continue;
+      if (isLampiranTbl || (!isMenimbangTable && !isUntukTable)) continue;
 
       for (let r = 0; r < t.getNumRows(); r++) {
         const row = t.getRow(r);
@@ -1289,10 +1442,11 @@ function createDocumentFromScratch(docTitle, targetFolder, payload, nomorData) {
   const rawTujuanScratch = (payload.tujuanTugas || "").trim().replace(/\s+/g, " ");
   let cleanTujuanScratch = rawTujuanScratch.replace(/^Mengikuti\s+(Kegiatan\s+)?/i, "").replace(/\.+$/, "").trim();
   if (!cleanTujuanScratch) cleanTujuanScratch = rawTujuanScratch.replace(/\.+$/, "").trim();
-  const tglScratch = (payload.tglKeg || payload.tanggalKegiatan || "").trim() || (payload.tanggalPenetapan || formatTanggalIndonesia(new Date()));
+  const tglScratch = (payload.tglKeg || payload.tanggalKegiatan || "").trim().replace(/\s+/g, " ");
+  const untukBaseScratch = "Mengikuti Kegiatan " + cleanTujuanScratch + (tglScratch ? (" pada tanggal " + tglScratch) : "");
   const untukScratchText = isSingle
-    ? "Mengikuti Kegiatan " + cleanTujuanScratch + " pada tanggal " + tglScratch + " sebagai " + ((payload.pegawaiList[0] && payload.pegawaiList[0].peran) || "Peserta") + "."
-    : "Mengikuti Kegiatan " + cleanTujuanScratch + " pada tanggal " + tglScratch;
+    ? untukBaseScratch + " sebagai " + ((payload.pegawaiList[0] && payload.pegawaiList[0].peran) || "Peserta") + "."
+    : untukBaseScratch;
 
   const tUntuk = body.appendTable([
     ["Untuk", ":", untukScratchText]
@@ -1338,6 +1492,14 @@ function createDocumentFromScratch(docTitle, targetFolder, payload, nomorData) {
 
     const pLampHeader = body.appendParagraph("Lampiran\nNomor\t: " + (nomorData.nomorSurat || "").trim() + "\nTanggal\t: " + ttdTanggal);
     pLampHeader.setFontFamily("Bookman Old Style").setFontSize(11).setSpacingAfter(8);
+
+    const targetKegiatanScratch = (payload.targetKegiatan && payload.targetKegiatan.trim() !== "")
+      ? payload.targetKegiatan.trim().replace(/\s+/g, " ")
+      : cleanTujuanScratch;
+    const pTargetKeg = body.appendParagraph("Daftar Peserta " + targetKegiatanScratch);
+    pTargetKeg.setFontFamily("Bookman Old Style").setFontSize(12).setBold(false)
+              .setAlignment(DocumentApp.HorizontalAlignment.CENTER)
+              .setSpacingBefore(4).setSpacingAfter(8).setLineSpacing(1.15);
 
     const lampData = [
       ["No", "Nama", "NIP", "Pangkat/Gol", "Jabatan", "Peran"]
