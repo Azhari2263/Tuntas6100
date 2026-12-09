@@ -279,7 +279,7 @@ function populateDocumentVariables(body, payload, nomorData) {
   const tglKeg = (payload.tglKeg || payload.tanggalKegiatan || "").trim().replace(/\s+/g, " ");
   const targetKegiatan = (payload.targetKegiatan && payload.targetKegiatan.trim() !== "")
     ? payload.targetKegiatan.trim().replace(/\s+/g, " ")
-    : cleanTujuan;
+    : "";
 
   body.replaceText("<<Untuk>>", cleanTujuan);
   body.replaceText("<<untuk>>", cleanTujuan);
@@ -356,6 +356,13 @@ function replaceAndCenterTargetKegiatan(body, targetKegiatan) {
         textEl.deleteText(startOffset, endOffset);
         if (replacement !== "") {
           textEl.insertText(startOffset, replacement);
+        } else {
+          // Bersihkan spasi berlebih bila field opsional dikosongkan (mis. "Daftar Peserta " -> "Daftar Peserta")
+          const curTxt = textEl.getText();
+          const trimmedEnd = curTxt.replace(/[ \t\u00A0]+$/, "");
+          if (trimmedEnd.length < curTxt.length) {
+            textEl.deleteText(trimmedEnd.length, curTxt.length - 1);
+          }
         }
       } catch (eTarget) {
         Logger.log("Peringatan replaceAndCenterTargetKegiatan: " + eTarget);
@@ -545,16 +552,15 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
     }
   }
 
-  // Pastikan judul "Daftar Peserta <<targetkegiatan>>" tampil rata tengah di atas tabel lampiran
-  // apabila template master Google Docs belum memuat placeholder <<targetkegiatan>>
+  // Pastikan judul "Daftar Peserta <<targetkegiatan>>" (atau "Daftar Peserta" bila dikosongkan)
+  // tampil rata tengah di atas tabel lampiran
   if (lampiranTable) {
     const hasPlaceholder = varResult && varResult.hasTargetKegiatanPlaceholder;
     const targetKegiatanText = (varResult && varResult.targetKegiatan) ||
-      (payload && payload.tujuanTugas
-        ? payload.tujuanTugas.trim().replace(/\s+/g, " ").replace(/^Mengikuti\s+(Kegiatan\s+)?/i, "").replace(/\.+$/, "").trim()
-        : "");
+      (payload && payload.targetKegiatan ? payload.targetKegiatan.trim().replace(/\s+/g, " ") : "");
+    const lampTitleText = targetKegiatanText !== "" ? ("Daftar Peserta " + targetKegiatanText) : "Daftar Peserta";
 
-    if (!hasPlaceholder && targetKegiatanText !== "") {
+    if (!hasPlaceholder) {
       try {
         const tableIdx = body.getChildIndex(lampiranTable);
         let existingDaftarPeserta = false;
@@ -578,6 +584,9 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
               emptyAbove.push(p);
             } else {
               if (/^Daftar\s+Peserta\b/i.test(pTxt)) {
+                if (pTxt.toLowerCase() === "daftar peserta" && targetKegiatanText !== "") {
+                  p.setText(lampTitleText);
+                }
                 p.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
                 p.setIndentStart(0).setIndentFirstLine(0).setIndentEnd(0);
                 existingDaftarPeserta = true;
@@ -591,11 +600,11 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
             if (emptyAbove.length >= 2) {
               targetPara = emptyAbove[1];
               try { targetPara.clear(); } catch (eClr) {}
-              targetPara.setText("Daftar Peserta " + targetKegiatanText);
+              targetPara.setText(lampTitleText);
             } else if (emptyAbove.length === 1) {
-              targetPara = body.insertParagraph(tableIdx - 1, "Daftar Peserta " + targetKegiatanText);
+              targetPara = body.insertParagraph(tableIdx - 1, lampTitleText);
             } else {
-              targetPara = body.insertParagraph(tableIdx, "Daftar Peserta " + targetKegiatanText);
+              targetPara = body.insertParagraph(tableIdx, lampTitleText);
             }
 
             if (targetPara) {
@@ -621,7 +630,7 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
   // Rapikan spasi paragraf kosong di sekitar tabel lampiran agar halaman 2 tidak meluap ke halaman 3
   if (lampiranTable) {
     try {
-      // 1. Rapikan paragraf kosong di atas tabel (antara "Tanggal:..." dan tabel)
+      // 1. Rapikan paragraf kosong di atas tabel (antara judul/Tanggal dan tabel)
       // Hapus paragraf kosong berlebih, sisakan maksimal 1 paragraf ringkas (6 pt)
       let tableIdx = body.getChildIndex(lampiranTable);
       const aboveEmptyEls = [];
@@ -650,8 +659,7 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
         }
       }
 
-      // 2. Rapikan paragraf kosong di bawah tabel (antara tabel dan titi mangsa tanda tangan)
-      // Hapus paragraf kosong berlebih, sisakan maksimal 1 paragraf ringkas (6 pt)
+      // 2. Pastikan jarak tepat 1 enter (1 baris kosong 12pt) di bawah tabel sebelum blok TTD
       tableIdx = body.getChildIndex(lampiranTable);
       const belowEmptyEls = [];
       for (let d = tableIdx + 1; d < body.getNumChildren(); d++) {
@@ -667,14 +675,22 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
           break;
         }
       }
-      for (let i = belowEmptyEls.length - 1; i >= 0; i--) {
-        if (i === 0) {
-          try { belowEmptyEls[i].clear(); } catch (e) {}
-          belowEmptyEls[i].setFontSize(6).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.0);
-        } else {
-          try { body.removeChild(belowEmptyEls[i]); } catch (eRem) {
+      if (belowEmptyEls.length === 0) {
+        if (tableIdx + 1 < body.getNumChildren()) {
+          const spAfter = body.insertParagraph(tableIdx + 1, " ");
+          try { spAfter.clear(); } catch (e) {}
+          spAfter.setFontFamily("Bookman Old Style").setFontSize(12).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+        }
+      } else {
+        for (let i = belowEmptyEls.length - 1; i >= 0; i--) {
+          if (i === 0) {
             try { belowEmptyEls[i].clear(); } catch (e) {}
-            belowEmptyEls[i].setFontSize(1).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.0);
+            belowEmptyEls[i].setFontFamily("Bookman Old Style").setFontSize(12).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+          } else {
+            try { body.removeChild(belowEmptyEls[i]); } catch (eRem) {
+              try { belowEmptyEls[i].clear(); } catch (e) {}
+              belowEmptyEls[i].setFontSize(1).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.0);
+            }
           }
         }
       }
@@ -967,6 +983,31 @@ function handleMenimbangClauseB(body, includeMenimbangB) {
 }
 
 /**
+ * Memperkirakan lebar teks Bookman Old Style 12pt dalam satuan point (pt)
+ */
+function estimateBookman12WidthPt(str) {
+  if (!str) return 0;
+  let w = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charAt(i);
+    if (ch === " " || ch === "i" || ch === "l" || ch === "I" || ch === "." || ch === "," || ch === ":" || ch === ";") {
+      w += 4.3;
+    } else if (ch === "t" || ch === "f" || ch === "j" || ch === "r") {
+      w += 4.9;
+    } else if (ch === "m" || ch === "w" || ch === "M" || ch === "W") {
+      w += 10.2;
+    } else if (ch >= "A" && ch <= "Z") {
+      w += 8.6;
+    } else if (ch >= "0" && ch <= "9") {
+      w += 7.2;
+    } else {
+      w += 6.8;
+    }
+  }
+  return w * 1.04;
+}
+
+/**
  * Menangani nama pejabat dan jabatan penandatangan
  */
 function handleSignatoryBlock(body, payload) {
@@ -1033,6 +1074,40 @@ function handleSignatoryBlock(body, payload) {
 
   scanForJabParagraphs(body);
 
+  // Deteksi posisi Lampiran dan lebar tabel Lampiran untuk penyelarasan TTD Halaman 2
+  let lampiranAnchorIdx = -1;
+  let lampTableWidthPt = 0;
+  try {
+    const numBodyChildren = body.getNumChildren();
+    for (let bi = 0; bi < numBodyChildren; bi++) {
+      const bChild = body.getChild(bi);
+      if (bChild.getType() === DocumentApp.ElementType.PARAGRAPH) {
+        const bTxt = bChild.asParagraph().getText().trim();
+        if (bTxt.indexOf("Lampiran") === 0 && lampiranAnchorIdx === -1) {
+          lampiranAnchorIdx = bi;
+        }
+      } else if (bChild.getType() === DocumentApp.ElementType.TABLE) {
+        const tbl = bChild.asTable();
+        for (let tr = 0; tr < tbl.getNumRows(); tr++) {
+          const rTxt = getRowText(tbl.getRow(tr));
+          if (rTxt.indexOf("Peran") !== -1 && (rTxt.indexOf("Nama") !== -1 || rTxt.indexOf("NIP") !== -1 || rTxt.indexOf("Pangkat") !== -1)) {
+            lampiranAnchorIdx = bi;
+            const hRow = tbl.getRow(tr);
+            let sumW = 0;
+            for (let c = 0; c < hRow.getNumCells(); c++) {
+              try {
+                const cw = hRow.getCell(c).getWidth();
+                if (cw && cw > 0) sumW += cw;
+              } catch (eCw) {}
+            }
+            if (sumW > 0) lampTableWidthPt = sumW;
+            break;
+          }
+        }
+      }
+    }
+  } catch (eLampScan) {}
+
   // Proses dari elemen terbawah ke atas (reverse) agar penambahan baris paragraf tidak menggeser index elemen lain
   targetJabParagraphs.reverse();
 
@@ -1050,8 +1125,8 @@ function handleSignatoryBlock(body, payload) {
         }
       }
 
-      // Tentukan posisi inden kiri yang seragam di sisi kanan halaman
-      // Halaman 1 Portrait: ~305pt; Halaman 2 Landscape (Lampiran): ~620pt
+      // Tentukan posisi inden kiri & kanan yang seragam di sisi kanan halaman
+      // Halaman 1 Portrait: ~305pt; Halaman 2 Landscape (Lampiran): sejajar garis batas kanan tabel Lampiran
       let rawInd = 0;
       if (pDate) {
         const dStart = pDate.getIndentStart() || 0;
@@ -1063,8 +1138,35 @@ function handleSignatoryBlock(body, payload) {
         rawInd = Math.max(jStart, jFirst);
       }
       const isTableCell = parent.getType() === DocumentApp.ElementType.TABLE_CELL;
-      const sigIndent = isTableCell ? 0 : (rawInd >= 300 ? 620 : 305);
-      const sigIndentEnd = isTableCell ? 0 : -25;
+      const isLampiranSig = !isTableCell && (rawInd >= 300 || (lampiranAnchorIdx !== -1 && parent.getType() === DocumentApp.ElementType.BODY_SECTION && childIdx > lampiranAnchorIdx));
+
+      let sigIndent = isTableCell ? 0 : 305;
+      let sigIndentEnd = isTableCell ? 0 : -25;
+
+      if (isLampiranSig) {
+        const landscapeContentWidth = 806.85;
+        const tblW = lampTableWidthPt > 0 ? lampTableWidthPt : 760.5;
+        const tableRightEdge = (landscapeContentWidth - tblW > 20)
+          ? Math.min(landscapeContentWidth, tblW + 15.4)
+          : Math.min(808, tblW);
+        const refContentWidth = (landscapeContentWidth - tblW > 20) ? landscapeContentWidth : 808;
+
+        const sigLines = [
+          pDate ? pDate.getText().trim() : "",
+          line1,
+          line2,
+          nama,
+          nip ? ("NIP. " + nip) : ""
+        ];
+        let maxLinePt = 0;
+        for (let sl = 0; sl < sigLines.length; sl++) {
+          const wPt = estimateBookman12WidthPt(sigLines[sl]);
+          if (wPt > maxLinePt) maxLinePt = wPt;
+        }
+        const sigBlockWidth = Math.max(190, Math.min(250, Math.ceil(maxLinePt)));
+        sigIndent = Math.max(300, Math.round(tableRightEdge - sigBlockWidth));
+        sigIndentEnd = Math.max(0, Math.round(refContentWidth - tableRightEdge));
+      }
 
       if (pDate) {
         // Pastikan titi mangsa diposisikan rata kiri (LEFT) sejajar dengan blok tanda tangan
@@ -1495,8 +1597,11 @@ function createDocumentFromScratch(docTitle, targetFolder, payload, nomorData) {
 
     const targetKegiatanScratch = (payload.targetKegiatan && payload.targetKegiatan.trim() !== "")
       ? payload.targetKegiatan.trim().replace(/\s+/g, " ")
-      : cleanTujuanScratch;
-    const pTargetKeg = body.appendParagraph("Daftar Peserta " + targetKegiatanScratch);
+      : "";
+    const lampTitleScratch = targetKegiatanScratch !== ""
+      ? ("Daftar Peserta " + targetKegiatanScratch)
+      : "Daftar Peserta";
+    const pTargetKeg = body.appendParagraph(lampTitleScratch);
     pTargetKeg.setFontFamily("Bookman Old Style").setFontSize(12).setBold(false)
               .setAlignment(DocumentApp.HorizontalAlignment.CENTER)
               .setSpacingBefore(4).setSpacingAfter(8).setLineSpacing(1.15);
@@ -1550,27 +1655,43 @@ function createDocumentFromScratch(docTitle, targetFolder, payload, nomorData) {
 
     const pSp = body.appendParagraph(" ");
     try { pSp.clear(); } catch (e) {}
-    pSp.setFontSize(6).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.0);
+    pSp.setFontFamily("Bookman Old Style").setFontSize(12).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
 
-    const pDate2 = body.appendParagraph(ttdTempat + ", " + ttdTanggal);
+    const scratchTableRightEdge = 808;
+    const scratchDateText = ttdTempat + ", " + ttdTanggal;
+    const scratchSigLines = [
+      scratchDateText,
+      ...(ttdJabatan.split("\n")),
+      ttdNama,
+      ttdNip ? ("NIP. " + ttdNip) : ""
+    ];
+    let scratchMaxLinePt = 0;
+    for (let sl = 0; sl < scratchSigLines.length; sl++) {
+      const wPt = estimateBookman12WidthPt(scratchSigLines[sl].trim());
+      if (wPt > scratchMaxLinePt) scratchMaxLinePt = wPt;
+    }
+    const scratchSigWidth = Math.max(190, Math.min(250, Math.ceil(scratchMaxLinePt)));
+    const scratchSigIndent = scratchTableRightEdge - scratchSigWidth;
+
+    const pDate2 = body.appendParagraph(scratchDateText);
     pDate2.setFontFamily("Bookman Old Style").setFontSize(12).setAlignment(DocumentApp.HorizontalAlignment.LEFT)
-          .setIndentStart(620).setIndentFirstLine(620).setIndentEnd(-25).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+          .setIndentStart(scratchSigIndent).setIndentFirstLine(scratchSigIndent).setIndentEnd(0).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
     const pJab2 = body.appendParagraph(ttdJabatan);
     pJab2.setFontFamily("Bookman Old Style").setFontSize(12).setAlignment(DocumentApp.HorizontalAlignment.LEFT)
-         .setIndentStart(620).setIndentFirstLine(620).setIndentEnd(-25).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+         .setIndentStart(scratchSigIndent).setIndentFirstLine(scratchSigIndent).setIndentEnd(0).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
     for (let s = 0; s < 4; s++) {
       const pBlank2 = body.appendParagraph(" ");
       try { pBlank2.clear(); } catch (e) {}
       pBlank2.setFontFamily("Bookman Old Style").setFontSize(12).setAlignment(DocumentApp.HorizontalAlignment.LEFT)
-             .setIndentStart(620).setIndentFirstLine(620).setIndentEnd(-25).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+             .setIndentStart(scratchSigIndent).setIndentFirstLine(scratchSigIndent).setIndentEnd(0).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
     }
     const pNama2 = body.appendParagraph(ttdNama);
     pNama2.setFontFamily("Bookman Old Style").setFontSize(12).setBold(false).setAlignment(DocumentApp.HorizontalAlignment.LEFT)
-          .setIndentStart(620).setIndentFirstLine(620).setIndentEnd(-25).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+          .setIndentStart(scratchSigIndent).setIndentFirstLine(scratchSigIndent).setIndentEnd(0).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
     if (ttdNip) {
       const pNip2 = body.appendParagraph("NIP. " + ttdNip);
       pNip2.setFontFamily("Bookman Old Style").setFontSize(12).setBold(false).setAlignment(DocumentApp.HorizontalAlignment.LEFT)
-           .setIndentStart(620).setIndentFirstLine(620).setIndentEnd(-25).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
+           .setIndentStart(scratchSigIndent).setIndentFirstLine(scratchSigIndent).setIndentEnd(0).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(1.15);
     }
   }
 
@@ -1780,17 +1901,89 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
     }
 
     // -------------------------------------------------------------------------
-    // PASS 2: Kunci seluruh blok tanda tangan (keepWithNext & keepLinesTogether)
-    // agar tidak pernah terpisah di batas halaman
+    // PASS 2: Kunci seluruh blok tanda tangan (keepWithNext & keepLinesTogether),
+    // sejajarkan ujung kanan TTD Lampiran dengan batas kanan tabel Lampiran,
+    // dan aktifkan pengulangan baris header tabel Lampiran di halaman berikutnya
     // -------------------------------------------------------------------------
     const pejabatNama = (payload && payload.pejabatNama ? payload.pejabatNama.trim() : "Muh Saichudin").toLowerCase();
     const pejabatJabatan = (payload && payload.pejabatJabatan ? payload.pejabatJabatan.trim() : "Kepala Badan Pusat Statistik").toLowerCase();
     const tempat = (payload && payload.tempatPenetapan ? payload.tempatPenetapan.trim() : "Pontianak").toLowerCase();
     const firstJabToken = pejabatJabatan.split(/\s+/)[0] || "kepala";
 
+    // Identifikasi section Landscape & tabel Lampiran pada mode Kolektif
+    let lampiranStartElIdx = -1;
+    let lampTableEl = null;
+    let lampHeaderRowIdx = 0;
+    let landscapeContentWidth = 806.86;
+    let lampTableRightEdge = 0;
+    let lampTargetIndentEnd = 0;
+
+    if (!isSingle) {
+      let lastSectionBreakStyle = null;
+      for (let i = 0; i < content.length; i++) {
+        const el = content[i];
+        if (el.sectionBreak && el.startIndex !== undefined && el.startIndex > 0 && el.sectionBreak.sectionStyle) {
+          lastSectionBreakStyle = el.sectionBreak.sectionStyle;
+          if (lampiranStartElIdx === -1) lampiranStartElIdx = i;
+        }
+        if (el.paragraph && lampiranStartElIdx === -1) {
+          if (getParaText(el).trim().indexOf("Lampiran") === 0) {
+            lampiranStartElIdx = i;
+          }
+        }
+        if (el.table && el.table.tableRows) {
+          for (let r = 0; r < el.table.tableRows.length; r++) {
+            const row = el.table.tableRows[r];
+            let rowTxt = "";
+            if (row.tableCells) {
+              for (let c = 0; c < row.tableCells.length; c++) {
+                const cellContent = row.tableCells[c].content || [];
+                for (let ci = 0; ci < cellContent.length; ci++) {
+                  if (cellContent[ci].paragraph) rowTxt += " " + getParaText(cellContent[ci]);
+                }
+              }
+            }
+            if (rowTxt.indexOf("Peran") !== -1 && (rowTxt.indexOf("Nama") !== -1 || rowTxt.indexOf("NIP") !== -1 || rowTxt.indexOf("Pangkat") !== -1)) {
+              lampTableEl = el;
+              lampHeaderRowIdx = r;
+              if (lampiranStartElIdx === -1 || i < lampiranStartElIdx) lampiranStartElIdx = i;
+              break;
+            }
+          }
+        }
+      }
+
+      if (lastSectionBreakStyle) {
+        const pw = lastSectionBreakStyle.pageSize && lastSectionBreakStyle.pageSize.width ? lastSectionBreakStyle.pageSize.width.magnitude : 935.55;
+        const ml = lastSectionBreakStyle.marginLeft ? lastSectionBreakStyle.marginLeft.magnitude : 72;
+        const mr = lastSectionBreakStyle.marginRight ? lastSectionBreakStyle.marginRight.magnitude : 56.69;
+        if (pw && pw > ml + mr) {
+          landscapeContentWidth = pw - ml - mr;
+        }
+      }
+
+      if (lampTableEl && lampTableEl.table && lampTableEl.table.tableStyle && lampTableEl.table.tableStyle.tableColumnProperties) {
+        const cols = lampTableEl.table.tableStyle.tableColumnProperties;
+        let sumColW = 0;
+        for (let c = 0; c < cols.length; c++) {
+          if (cols[c].width && cols[c].width.magnitude) {
+            sumColW += cols[c].width.magnitude;
+          }
+        }
+        if (sumColW > 0) {
+          if (landscapeContentWidth - sumColW > 20) {
+            lampTableRightEdge = Math.min(landscapeContentWidth, sumColW + 15.4);
+          } else {
+            lampTableRightEdge = Math.min(landscapeContentWidth, sumColW);
+          }
+          lampTargetIndentEnd = Math.max(0, Math.round((landscapeContentWidth - lampTableRightEdge) * 10) / 10);
+        }
+      }
+    }
+
     const keepRequests = [];
 
-    function processSignatureBlocksInList(elList) {
+    function processSignatureBlocksInList(elList, isTopLevelBody) {
       if (!elList || elList.length === 0) return;
 
       for (let i = 0; i < elList.length; i++) {
@@ -1802,7 +1995,7 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
             const row = el.table.tableRows[r];
             if (!row.tableCells) continue;
             for (let c = 0; c < row.tableCells.length; c++) {
-              processSignatureBlocksInList(row.tableCells[c].content);
+              processSignatureBlocksInList(row.tableCells[c].content, false);
             }
           }
           continue;
@@ -1863,21 +2056,47 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
 
         // Jika nama belum terdeteksi dengan pencocokan eksplisit, tetap kunci minimal date + jabatan + spacer + baris non-kosong pertama setelah spacer
         if (sigBlock.length >= 2) {
+          const isLampSigBlock = !isSingle && isTopLevelBody && lampiranStartElIdx !== -1 && i > lampiranStartElIdx && lampTableRightEdge > 0;
+          let blockIndentStart = null;
+          if (isLampSigBlock) {
+            let maxLinePt = 0;
+            for (let k = 0; k < sigBlock.length; k++) {
+              const lineStr = getParaText(sigBlock[k]).trim();
+              if (lineStr) {
+                const wPt = estimateBookman12WidthPt(lineStr);
+                if (wPt > maxLinePt) maxLinePt = wPt;
+              }
+            }
+            const sigBlockWidth = Math.max(190, Math.min(250, Math.ceil(maxLinePt)));
+            blockIndentStart = Math.max(300, Math.round((lampTableRightEdge - sigBlockWidth) * 10) / 10);
+          }
+
           for (let k = 0; k < sigBlock.length; k++) {
             const sp = sigBlock[k];
             if (sp.startIndex === undefined || sp.endIndex === undefined) continue;
             const isLastInBlock = (k === sigBlock.length - 1);
+            const pStyle = {
+              keepWithNext: !isLastInBlock,
+              keepLinesTogether: true
+            };
+            let fieldsStr = "keepWithNext,keepLinesTogether";
+
+            if (isLampSigBlock && blockIndentStart !== null) {
+              pStyle.alignment = "START";
+              pStyle.indentStart = { magnitude: blockIndentStart, unit: "PT" };
+              pStyle.indentFirstLine = { magnitude: blockIndentStart, unit: "PT" };
+              pStyle.indentEnd = { magnitude: lampTargetIndentEnd, unit: "PT" };
+              fieldsStr += ",alignment,indentStart,indentFirstLine,indentEnd";
+            }
+
             keepRequests.push({
               updateParagraphStyle: {
                 range: {
                   startIndex: sp.startIndex,
                   endIndex: sp.endIndex
                 },
-                paragraphStyle: {
-                  keepWithNext: !isLastInBlock,
-                  keepLinesTogether: true
-                },
-                fields: "keepWithNext,keepLinesTogether"
+                paragraphStyle: pStyle,
+                fields: fieldsStr
               }
             });
           }
@@ -1886,10 +2105,41 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
       }
     }
 
-    processSignatureBlocksInList(content);
+    processSignatureBlocksInList(content, true);
 
     if (keepRequests.length > 0) {
       sendBatchUpdate(keepRequests, "keepSignatureTogether");
+    }
+
+    // Aktifkan pengulangan header kolom tabel Lampiran pada halaman berikutnya & cegah baris terpotong lintas halaman
+    if (!isSingle && lampTableEl && lampTableEl.startIndex !== undefined) {
+      const pinnedCount = lampHeaderRowIdx + 1;
+      sendBatchUpdate([
+        {
+          pinTableHeaderRows: {
+            tableStartLocation: { index: lampTableEl.startIndex },
+            pinnedHeaderRowsCount: pinnedCount
+          }
+        }
+      ], "pinLampiranHeader");
+
+      const numLampRows = lampTableEl.table && lampTableEl.table.tableRows ? lampTableEl.table.tableRows.length : 0;
+      if (numLampRows > 0) {
+        const allRowIndices = [];
+        for (let rIdx = 0; rIdx < numLampRows; rIdx++) {
+          allRowIndices.push(rIdx);
+        }
+        sendBatchUpdate([
+          {
+            updateTableRowStyle: {
+              tableStartLocation: { index: lampTableEl.startIndex },
+              rowIndices: allRowIndices,
+              tableRowStyle: { preventOverflow: true },
+              fields: "preventOverflow"
+            }
+          }
+        ], "preventLampiranRowOverflow");
+      }
     }
   } catch (err) {
     Logger.log("Peringatan finalizeDocumentLayoutViaApi: " + err);
