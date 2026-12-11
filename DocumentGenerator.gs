@@ -104,11 +104,13 @@ function generateSuratTugasDocument(payload, nomorData) {
   // Finalisasi tata letak via Docs API:
   // 1) Hapus Section Break / Page Break / paragraf kosong sisa agar tidak ada halaman kosong
   // 2) Kunci blok tanda tangan (keepWithNext & keepLinesTogether) agar tidak pernah terpisah lintas halaman
-  finalizeDocumentLayoutViaApi(newDocFile.getId(), isSingle, payload);
+  // 3) Aktifkan pengulangan header kolom tabel Lampiran (pinTableHeaderRows)
+  const apiLayoutResult = finalizeDocumentLayoutViaApi(newDocFile.getId(), isSingle, payload);
 
   // 6. Pastikan isi Halaman 1 (dari SURAT TUGAS s.d. TTD) muat utuh dalam 1 halaman
-  //    (jika meluap, otomatis perkecil ukuran font bertahap 11 -> 10 -> 9 -> 8 pt), lalu ekspor PDF
-  const pdfBlob = ensurePageOneFitsAndExportPdf(newDocFile.getId(), isSingle, pdfTitle);
+  //    (jika meluap, otomatis perkecil ukuran font bertahap 11 -> 10 -> 9 -> 8 pt),
+  //    serta pastikan header tabel Lampiran berulang pada tiap halaman sebelum ekspor PDF
+  const pdfBlob = ensurePageOneFitsAndExportPdf(newDocFile.getId(), isSingle, pdfTitle, payload, apiLayoutResult);
   newDocFile = DriveApp.getFileById(newDocFile.getId());
   const pdfFile = targetFolder.createFile(pdfBlob);
 
@@ -444,24 +446,9 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
   body.replaceText("\\{\\{PANG/GOL_DITUGASKAN\\}\\}", "(terlampir)");
   body.replaceText("\\{\\{JABATAN_DITUGASKAN\\}\\}", "(terlampir)");
 
-  const tables = body.getTables();
-  let lampiranTable = null;
-  let headerRowIndex = -1;
-
-  // Cari tabel lampiran yang memuat kolom daftar pegawai
-  for (let i = 0; i < tables.length; i++) {
-    const t = tables[i];
-    for (let r = 0; r < t.getNumRows(); r++) {
-      const rowText = getRowText(t.getRow(r));
-      if (rowText.indexOf("Peran") !== -1 && 
-          (rowText.indexOf("Nama") !== -1 || rowText.indexOf("NIP") !== -1 || rowText.indexOf("Pangkat") !== -1)) {
-        lampiranTable = t;
-        headerRowIndex = r;
-        break;
-      }
-    }
-    if (lampiranTable) break;
-  }
+  const lampInfo = findLampiranTableInBody(body);
+  const lampiranTable = lampInfo ? lampInfo.table : null;
+  const headerRowIndex = lampInfo ? lampInfo.headerRowIndex : -1;
 
   if (lampiranTable && headerRowIndex !== -1) {
     // 1. Identifikasi apakah baris terakhir tabel adalah blok tanda tangan (seperti pada Template Surtug.docx asli)
@@ -471,12 +458,7 @@ function applyCollectivePersonLayout(body, pegawaiList, payload, varResult) {
 
     if (lastRowIndex > headerRowIndex) {
       const lastRowText = getRowText(lampiranTable.getRow(lastRowIndex));
-      if (lastRowText.indexOf("Kepala") !== -1 || 
-          lastRowText.indexOf("Muh Saichudin") !== -1 || 
-          lastRowText.indexOf("Pontianak") !== -1 || 
-          lastRowText.indexOf("[TEMPAT_PENETAPAN]") !== -1 || 
-          lastRowText.indexOf("{{TEMPAT_PENETAPAN}}") !== -1 ||
-          (payload && payload.pejabatNama && lastRowText.indexOf(payload.pejabatNama.trim()) !== -1)) {
+      if (isLampiranSignatureRow(lastRowText, payload)) {
         hasSigRow = true;
         sigRowIndex = lastRowIndex;
       }
@@ -950,6 +932,68 @@ function getTableText(table) {
 }
 
 /**
+ * Memeriksa apakah baris merupakan header kolom tabel Lampiran kolektif
+ */
+function isLampiranTableHeaderRow(rowTxt, colCount) {
+  if (!rowTxt) return false;
+  const t = String(rowTxt).replace(/\s+/g, " ").trim().toLowerCase();
+  if (!t) return false;
+  if (t.indexOf("peran") !== -1 && (t.indexOf("nama") !== -1 || t.indexOf("nip") !== -1 || t.indexOf("pangkat") !== -1)) {
+    return true;
+  }
+  return /\bno\b/.test(t) && /\bnama\b/.test(t) &&
+         (/\bnip\b/.test(t) || /\bpangkat\b/.test(t) || /\bjabatan\b/.test(t)) &&
+         (!colCount || colCount >= 5);
+}
+
+/**
+ * Memeriksa apakah tabel merupakan tabel Lampiran kolektif
+ */
+function isLampiranTable(table) {
+  if (!table) return false;
+  for (let r = 0; r < table.getNumRows(); r++) {
+    const row = table.getRow(r);
+    if (isLampiranTableHeaderRow(getRowText(row), row.getNumCells())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Mencari tabel Lampiran kolektif beserta posisi anak body & indeks baris header kolom
+ */
+function findLampiranTableInBody(body) {
+  if (!body) return null;
+  const numChildren = body.getNumChildren();
+  for (let bi = 0; bi < numChildren; bi++) {
+    const child = body.getChild(bi);
+    if (child.getType() !== DocumentApp.ElementType.TABLE) continue;
+    const t = child.asTable();
+    for (let r = 0; r < t.getNumRows(); r++) {
+      const row = t.getRow(r);
+      if (isLampiranTableHeaderRow(getRowText(row), row.getNumCells())) {
+        return { table: t, bodyIndex: bi, headerRowIndex: r };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Memeriksa apakah baris terakhir tabel gabungan merupakan blok tanda tangan
+ */
+function isLampiranSignatureRow(rowText, payload) {
+  if (!rowText) return false;
+  return rowText.indexOf("Kepala") !== -1 ||
+         rowText.indexOf("Muh Saichudin") !== -1 ||
+         rowText.indexOf("Pontianak") !== -1 ||
+         rowText.indexOf("[TEMPAT_PENETAPAN]") !== -1 ||
+         rowText.indexOf("{{TEMPAT_PENETAPAN}}") !== -1 ||
+         (payload && payload.pejabatNama && rowText.indexOf(payload.pejabatNama.trim()) !== -1);
+}
+
+/**
  * Menangani konsiderans Menimbang butir b
  */
 function handleMenimbangClauseB(body, includeMenimbangB) {
@@ -1089,14 +1133,13 @@ function handleSignatoryBlock(body, payload) {
       } else if (bChild.getType() === DocumentApp.ElementType.TABLE) {
         const tbl = bChild.asTable();
         for (let tr = 0; tr < tbl.getNumRows(); tr++) {
-          const rTxt = getRowText(tbl.getRow(tr));
-          if (rTxt.indexOf("Peran") !== -1 && (rTxt.indexOf("Nama") !== -1 || rTxt.indexOf("NIP") !== -1 || rTxt.indexOf("Pangkat") !== -1)) {
+          const tblRow = tbl.getRow(tr);
+          if (isLampiranTableHeaderRow(getRowText(tblRow), tblRow.getNumCells())) {
             lampiranAnchorIdx = bi;
-            const hRow = tbl.getRow(tr);
             let sumW = 0;
-            for (let c = 0; c < hRow.getNumCells(); c++) {
+            for (let c = 0; c < tblRow.getNumCells(); c++) {
               try {
-                const cw = hRow.getCell(c).getWidth();
+                const cw = tblRow.getCell(c).getWidth();
                 if (cw && cw > 0) sumW += cw;
               } catch (eCw) {}
             }
@@ -1338,7 +1381,7 @@ function cleanUpStrayBold(body) {
       const t = tables[i];
       const tText = getTableText(t);
       // Hanya proses tabel konsiderans & penugasan, jangan sentuh baris header tabel lampiran
-      const isLampiranTbl = tText.indexOf("Peran") !== -1 && (tText.indexOf("Nama") !== -1 || tText.indexOf("NIP") !== -1 || tText.indexOf("Pangkat") !== -1);
+      const isLampiranTbl = isLampiranTable(t);
       if (!isLampiranTbl && (tText.indexOf("Menimbang") !== -1 || tText.indexOf("Mengingat") !== -1 || 
           tText.indexOf("Kepada") !== -1 || tText.indexOf("Untuk") !== -1)) {
         for (let r = 0; r < t.getNumRows(); r++) {
@@ -1406,7 +1449,7 @@ function normalizeNarrativeWhitespace(body) {
     for (let tIdx = 0; tIdx < tables.length; tIdx++) {
       const t = tables[tIdx];
       const tText = getTableText(t);
-      const isLampiranTbl = tText.indexOf("Peran") !== -1 && (tText.indexOf("Nama") !== -1 || tText.indexOf("NIP") !== -1 || tText.indexOf("Pangkat") !== -1);
+      const isLampiranTbl = isLampiranTable(t);
       const isMenimbangTable = tText.indexOf("Menimbang") !== -1 || tText.indexOf("merujuk surat dari") !== -1;
       const isUntukTable = tText.indexOf("Untuk") !== -1 && tText.indexOf("Mengikuti Kegiatan") !== -1;
 
@@ -1732,27 +1775,62 @@ function formatBorderlessTable(table, colWidths) {
  *    TIDAK PERNAH terpisah lintas halaman.
  */
 function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
-  if (!docId) return;
+  const layoutStatus = { apiAvailable: false, pinnedHeaderOk: false };
+  if (!docId) return layoutStatus;
   try {
+    const hasAdvancedDocs = (typeof Docs !== "undefined" && Docs && Docs.Documents &&
+                             typeof Docs.Documents.get === "function" &&
+                             typeof Docs.Documents.batchUpdate === "function");
     const token = ScriptApp.getOAuthToken();
     const getUrl = "https://docs.googleapis.com/v1/documents/" + docId;
     const updateUrl = "https://docs.googleapis.com/v1/documents/" + docId + ":batchUpdate";
 
     function fetchDocData() {
+      if (hasAdvancedDocs) {
+        try {
+          const advDoc = Docs.Documents.get(docId);
+          if (advDoc) return advDoc;
+        } catch (advErr) {
+          Logger.log("Docs Advanced Service GET catatan: " + advErr);
+        }
+      }
       const res = UrlFetchApp.fetch(getUrl, {
         method: "get",
         headers: { "Authorization": "Bearer " + token },
         muteHttpExceptions: true
       });
       if (res.getResponseCode() !== 200) {
-        Logger.log("Docs API GET catatan: " + res.getContentText());
+        Logger.log("Docs API GET catatan (" + res.getResponseCode() + "): " + res.getContentText().substring(0, 400));
         return null;
       }
       return JSON.parse(res.getContentText());
     }
 
+    function extractBodyContext(d) {
+      if (!d) return { content: [], tabId: null };
+      if (d.body && d.body.content) {
+        return { content: d.body.content, tabId: null };
+      }
+      if (d.tabs && d.tabs.length > 0 && d.tabs[0].documentTab && d.tabs[0].documentTab.body) {
+        return {
+          content: d.tabs[0].documentTab.body.content || [],
+          tabId: (d.tabs[0].tabProperties && d.tabs[0].tabProperties.tabId) ? d.tabs[0].tabProperties.tabId : null
+        };
+      }
+      return { content: [], tabId: null };
+    }
+
     function sendBatchUpdate(requests, label) {
       if (!requests || requests.length === 0) return true;
+      if (hasAdvancedDocs) {
+        try {
+          Docs.Documents.batchUpdate({ requests: requests }, docId);
+          Logger.log("Docs Advanced Service BatchUpdate (" + label + ") status: 200");
+          return true;
+        } catch (advUpdErr) {
+          Logger.log("Docs Advanced Service BatchUpdate (" + label + ") gagal: " + advUpdErr);
+        }
+      }
       const updateRes = UrlFetchApp.fetch(updateUrl, {
         method: "post",
         headers: {
@@ -1762,8 +1840,9 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
         payload: JSON.stringify({ requests: requests }),
         muteHttpExceptions: true
       });
-      Logger.log("Docs API BatchUpdate (" + label + ") status: " + updateRes.getResponseCode());
-      return updateRes.getResponseCode() === 200;
+      const code = updateRes.getResponseCode();
+      Logger.log("Docs API BatchUpdate (" + label + ") status: " + code + (code !== 200 ? " -> " + updateRes.getContentText().substring(0, 300) : ""));
+      return code === 200;
     }
 
     function getParaText(el) {
@@ -1788,12 +1867,15 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
     }
 
     let docData = fetchDocData();
-    if (!docData) return;
+    if (!docData) return layoutStatus;
+    layoutStatus.apiAvailable = true;
 
     // -------------------------------------------------------------------------
     // PASS 1A: Hapus Section Break berlebih (hanya startIndex > 0; jangan sentuh content[0])
     // -------------------------------------------------------------------------
-    let content = docData.body && docData.body.content ? docData.body.content : [];
+    let bodyCtx = extractBodyContext(docData);
+    let content = bodyCtx.content;
+    let activeTabId = bodyCtx.tabId;
     const sectionBreaks = [];
     for (let i = 0; i < content.length; i++) {
       const el = content[i];
@@ -1818,8 +1900,10 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
     if (sbRequests.length > 0) {
       sendBatchUpdate(sbRequests, "sectionBreaks");
       docData = fetchDocData();
-      if (!docData) return;
-      content = docData.body && docData.body.content ? docData.body.content : [];
+      if (!docData) return layoutStatus;
+      bodyCtx = extractBodyContext(docData);
+      content = bodyCtx.content;
+      activeTabId = bodyCtx.tabId;
     }
 
     // -------------------------------------------------------------------------
@@ -1894,8 +1978,10 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
 
           sendBatchUpdate(trimRequests, "trimTrailingEmpty");
           docData = fetchDocData();
-          if (!docData) return;
-          content = docData.body && docData.body.content ? docData.body.content : [];
+          if (!docData) return layoutStatus;
+          bodyCtx = extractBodyContext(docData);
+          content = bodyCtx.content;
+          activeTabId = bodyCtx.tabId;
         }
       }
     }
@@ -1943,7 +2029,8 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
                 }
               }
             }
-            if (rowTxt.indexOf("Peran") !== -1 && (rowTxt.indexOf("Nama") !== -1 || rowTxt.indexOf("NIP") !== -1 || rowTxt.indexOf("Pangkat") !== -1)) {
+            const colCount = row.tableCells ? row.tableCells.length : 0;
+            if (isLampiranTableHeaderRow(rowTxt, colCount)) {
               lampTableEl = el;
               lampHeaderRowIdx = r;
               if (lampiranStartElIdx === -1 || i < lampiranStartElIdx) lampiranStartElIdx = i;
@@ -2113,15 +2200,20 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
 
     // Aktifkan pengulangan header kolom tabel Lampiran pada halaman berikutnya & cegah baris terpotong lintas halaman
     if (!isSingle && lampTableEl && lampTableEl.startIndex !== undefined) {
-      const pinnedCount = lampHeaderRowIdx + 1;
-      sendBatchUpdate([
-        {
-          pinTableHeaderRows: {
-            tableStartLocation: { index: lampTableEl.startIndex },
-            pinnedHeaderRowsCount: pinnedCount
+      const tableLoc = { index: lampTableEl.startIndex };
+      if (activeTabId) tableLoc.tabId = activeTabId;
+
+      if (lampHeaderRowIdx <= 1) {
+        const pinnedCount = lampHeaderRowIdx + 1;
+        layoutStatus.pinnedHeaderOk = sendBatchUpdate([
+          {
+            pinTableHeaderRows: {
+              tableStartLocation: tableLoc,
+              pinnedHeaderRowsCount: pinnedCount
+            }
           }
-        }
-      ], "pinLampiranHeader");
+        ], "pinLampiranHeader");
+      }
 
       const numLampRows = lampTableEl.table && lampTableEl.table.tableRows ? lampTableEl.table.tableRows.length : 0;
       if (numLampRows > 0) {
@@ -2132,7 +2224,7 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
         sendBatchUpdate([
           {
             updateTableRowStyle: {
-              tableStartLocation: { index: lampTableEl.startIndex },
+              tableStartLocation: tableLoc,
               rowIndices: allRowIndices,
               tableRowStyle: { preventOverflow: true },
               fields: "preventOverflow"
@@ -2141,8 +2233,10 @@ function finalizeDocumentLayoutViaApi(docId, isSingle, payload) {
         ], "preventLampiranRowOverflow");
       }
     }
+    return layoutStatus;
   } catch (err) {
     Logger.log("Peringatan finalizeDocumentLayoutViaApi: " + err);
+    return layoutStatus;
   }
 }
 
@@ -2254,11 +2348,14 @@ function applyPageOneFontSize(body, fontSize) {
  * Mengekspor PDF sekaligus memastikan Halaman 1 (dari "SURAT TUGAS" s.d. TTD) muat utuh dalam 1 halaman.
  * Jika pada ukuran font bawaan (12pt) masih meluap ke halaman berikutnya, ukuran font dari
  * "SURAT TUGAS" hingga TTD otomatis diperkecil bertahap (11 -> 10 -> 9 -> 8 pt) hingga muat 1 halaman.
+ * Setelah Halaman 1 stabil, memastikan tabel Lampiran multi-halaman mengulang baris header kolom di tiap halaman.
  */
-function ensurePageOneFitsAndExportPdf(docId, isSingle, pdfTitle) {
+function ensurePageOneFitsAndExportPdf(docId, isSingle, pdfTitle, payload, apiLayoutResult) {
   let file = DriveApp.getFileById(docId);
   let pdfBlob = file.getAs("application/pdf").setName(pdfTitle);
   let actualPages = countPdfPages(pdfBlob);
+  let finalLayoutResult = apiLayoutResult || { apiAvailable: false, pinnedHeaderOk: false };
+  let docResavedByAutoFit = false;
 
   const fontSteps = [11, 10, 9, 8];
 
@@ -2270,6 +2367,7 @@ function ensurePageOneFitsAndExportPdf(docId, isSingle, pdfTitle) {
         const doc = DocumentApp.openById(docId);
         applyPageOneFontSize(doc.getBody(), size);
         doc.saveAndClose();
+        docResavedByAutoFit = true;
 
         file = DriveApp.getFileById(docId);
         pdfBlob = file.getAs("application/pdf").setName(pdfTitle);
@@ -2291,6 +2389,7 @@ function ensurePageOneFitsAndExportPdf(docId, isSingle, pdfTitle) {
         const doc = DocumentApp.openById(docId);
         applyPageOneFontSize(doc.getBody(), size);
         doc.saveAndClose();
+        docResavedByAutoFit = true;
 
         file = DriveApp.getFileById(docId);
         const testBlob = file.getAs("application/pdf").setName(pdfTitle);
@@ -2310,17 +2409,277 @@ function ensurePageOneFitsAndExportPdf(docId, isSingle, pdfTitle) {
           const docRestore = DocumentApp.openById(docId);
           applyPageOneFontSize(docRestore.getBody(), 12);
           docRestore.saveAndClose();
+          docResavedByAutoFit = true;
           file = DriveApp.getFileById(docId);
           pdfBlob = file.getAs("application/pdf").setName(pdfTitle);
+          actualPages = countPdfPages(pdfBlob);
           break;
         } else if (fitted) {
           break;
         }
       }
     }
+
+    // Jika DocumentApp sempat menyimpan ulang dokumen di atas dan Docs API tersedia,
+    // pastikan pengaturan layout & pin header tabel tetap aktif pada versi dokumen terakhir
+    if (docResavedByAutoFit && finalLayoutResult && finalLayoutResult.apiAvailable) {
+      finalLayoutResult = finalizeDocumentLayoutViaApi(docId, false, payload);
+      file = DriveApp.getFileById(docId);
+      pdfBlob = file.getAs("application/pdf").setName(pdfTitle);
+      actualPages = countPdfPages(pdfBlob);
+    }
+
+    // Fallback murni DocumentApp bila Docs API tidak aktif/gagal pin header
+    // dan tabel Lampiran benar-benar berlanjut ke halaman berikutnya
+    if (actualPages > 2 && !(finalLayoutResult && finalLayoutResult.pinnedHeaderOk)) {
+      const paginatedBlob = paginateLampiranTableWithRepeatedHeaderFallback(docId, pdfTitle, payload);
+      if (paginatedBlob) {
+        pdfBlob = paginatedBlob;
+      }
+    }
   }
 
   return pdfBlob;
+}
+
+/**
+ * Fallback murni DocumentApp: memecah tabel Lampiran yang meluap lebih dari 1 halaman
+ * menjadi tabel per halaman dengan menyalin baris header kolom secara otomatis di setiap halaman berikutnya.
+ * Hanya dijalankan bila pinTableHeaderRows melalui Google Docs API tidak berhasil/tidak aktif.
+ */
+function paginateLampiranTableWithRepeatedHeaderFallback(docId, pdfTitle, payload) {
+  let restoreTrailingSignature = null;
+  let setTableDataSlice = null;
+  let totalData = 0;
+  let cursor = 0;
+  let curTableBodyIdx = -1;
+  let curTopPrefixCount = 1;
+  let detachedState = false;
+  try {
+    let doc = DocumentApp.openById(docId);
+    let body = doc.getBody();
+    const lampInfo = findLampiranTableInBody(body);
+    if (!lampInfo || !lampInfo.table) {
+      doc.saveAndClose();
+      return null;
+    }
+
+    const origTable = lampInfo.table;
+    const origTableIdx = lampInfo.bodyIndex;
+    const headerRowIndex = lampInfo.headerRowIndex;
+    curTableBodyIdx = origTableIdx;
+    curTopPrefixCount = headerRowIndex + 1;
+    const numRows = origTable.getNumRows();
+    const lastRowIndex = numRows - 1;
+    const hasSigRow = (lastRowIndex > headerRowIndex) &&
+      isLampiranSignatureRow(getRowText(origTable.getRow(lastRowIndex)), payload);
+    const dataStartIdx = headerRowIndex + 1;
+    const dataEndIdx = hasSigRow ? lastRowIndex : numRows;
+
+    if (dataEndIdx - dataStartIdx < 2) {
+      doc.saveAndClose();
+      return null;
+    }
+
+    // Simpan snapshot seluruh baris tabel, gaya tabel, serta blok TTD sesudah tabel
+    const tableTemplate = origTable.copy().asTable();
+    const dataRowClones = [];
+    for (let r = dataStartIdx; r < dataEndIdx; r++) {
+      dataRowClones.push(origTable.getRow(r).copy().asTableRow());
+    }
+    const sigRowClone = hasSigRow ? origTable.getRow(lastRowIndex).copy().asTableRow() : null;
+
+    // Pastikan terdapat paragraf jangkar 1pt di akhir body agar semua elemen sesudah tabel aman dilepas sementara
+    let anchorTail = body.getChild(body.getNumChildren() - 1);
+    if (anchorTail.getType() !== DocumentApp.ElementType.PARAGRAPH || getElementText(anchorTail).trim() !== "") {
+      anchorTail = body.appendParagraph(" ");
+      try { anchorTail.clear(); } catch (e) {}
+    }
+    anchorTail.asParagraph().setFontSize(1).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(0.5);
+
+    const anchorIdx = body.getNumChildren() - 1;
+    let lastNonEmptyAfterIdx = -1;
+    for (let k = anchorIdx - 1; k > origTableIdx; k--) {
+      const ch = body.getChild(k);
+      if (getElementText(ch).trim() !== "") {
+        lastNonEmptyAfterIdx = k;
+        break;
+      }
+      if (ch.getType() === DocumentApp.ElementType.PARAGRAPH) {
+        const pCh = ch.asParagraph();
+        let hasInline = false;
+        for (let ci = 0; ci < pCh.getNumChildren(); ci++) {
+          if (pCh.getChild(ci).getType() === DocumentApp.ElementType.INLINE_IMAGE) {
+            hasInline = true;
+            break;
+          }
+        }
+        if (hasInline) {
+          lastNonEmptyAfterIdx = k;
+          break;
+        }
+      }
+    }
+
+    const afterTableClones = [];
+    for (let k = origTableIdx + 1; k <= lastNonEmptyAfterIdx; k++) {
+      afterTableClones.push(body.getChild(k).copy());
+    }
+    for (let k = anchorIdx - 1; k >= origTableIdx + 1; k--) {
+      try { body.removeChild(body.getChild(k)); } catch (eRem) {}
+    }
+    if (hasSigRow) {
+      origTable.removeRow(origTable.getNumRows() - 1);
+    }
+
+    doc.saveAndClose();
+    detachedState = true;
+
+    // Helper memulihkan TTD tepat di bawah tabel terakhir
+    restoreTrailingSignature = function(targetBody, afterTableBodyIdx) {
+      if (sigRowClone) {
+        const lastTbl = targetBody.getChild(afterTableBodyIdx).asTable();
+        lastTbl.appendTableRow(sigRowClone.copy().asTableRow());
+      } else if (afterTableClones.length > 0) {
+        let insertAt = afterTableBodyIdx + 1;
+        for (let a = 0; a < afterTableClones.length; a++) {
+          const elCopy = afterTableClones[a].copy();
+          const eType = elCopy.getType();
+          if (eType === DocumentApp.ElementType.PARAGRAPH) {
+            targetBody.insertParagraph(insertAt++, elCopy.asParagraph());
+          } else if (eType === DocumentApp.ElementType.LIST_ITEM) {
+            targetBody.insertListItem(insertAt++, elCopy.asListItem());
+          }
+        }
+      }
+      cleanTrailingEmptyParagraphs(targetBody);
+    };
+
+    setTableDataSlice = function(tbl, topPrefixCount, startIdx, endExcl) {
+      for (let r = tbl.getNumRows() - 1; r >= topPrefixCount; r--) {
+        tbl.removeRow(r);
+      }
+      for (let i = startIdx; i < endExcl; i++) {
+        tbl.appendTableRow(dataRowClones[i].copy().asTableRow());
+      }
+    };
+
+    function insertHeaderOnlyTableAt(targetBody, insertIdx) {
+      const nextTbl = targetBody.insertTable(insertIdx, tableTemplate.copy().asTable());
+      for (let r = nextTbl.getNumRows() - 1; r >= 0; r--) {
+        if (r !== headerRowIndex) {
+          nextTbl.removeRow(r);
+        }
+      }
+      return nextTbl;
+    }
+
+    // Pastikan tabel Lampiran itu sendiri memang meluap (> 2 halaman tanpa TTD)
+    let file = DriveApp.getFileById(docId);
+    const tableOnlyBlob = file.getAs("application/pdf").setName(pdfTitle);
+    const tableOnlyPages = countPdfPages(tableOnlyBlob);
+    if (tableOnlyPages <= 2) {
+      doc = DocumentApp.openById(docId);
+      body = doc.getBody();
+      restoreTrailingSignature(body, origTableIdx);
+      detachedState = false;
+      doc.saveAndClose();
+      return DriveApp.getFileById(docId).getAs("application/pdf").setName(pdfTitle);
+    }
+
+    // Bagi baris tabel per halaman memakai pencarian biner berdasar jumlah halaman PDF aktual
+    let currentPage = 2;
+    cursor = 0;
+    totalData = dataRowClones.length;
+    let splitIter = 0;
+
+    while (cursor < totalData && splitIter < 30) {
+      splitIter++;
+      if (splitIter > 1) {
+        file = DriveApp.getFileById(docId);
+        const remPages = countPdfPages(file.getAs("application/pdf"));
+        if (remPages <= currentPage) {
+          break;
+        }
+      }
+
+      if (totalData - cursor < 2) {
+        break;
+      }
+
+      doc = DocumentApp.openById(docId);
+      body = doc.getBody();
+      const pBreak = body.insertParagraph(curTableBodyIdx + 1, " ");
+      try { pBreak.clear(); } catch (e) {}
+      pBreak.setFontFamily("Bookman Old Style").setFontSize(1).setSpacingBefore(0).setSpacingAfter(0).setLineSpacing(0.5);
+      pBreak.setIndentStart(0).setIndentFirstLine(0).setIndentEnd(0);
+      pBreak.appendPageBreak();
+      insertHeaderOnlyTableAt(body, curTableBodyIdx + 2);
+      doc.saveAndClose();
+
+      let lo = 1;
+      let hi = (totalData - cursor) - 1;
+      let bestK = 0;
+
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        doc = DocumentApp.openById(docId);
+        body = doc.getBody();
+        const curTbl = body.getChild(curTableBodyIdx).asTable();
+        const nxtTbl = body.getChild(curTableBodyIdx + 2).asTable();
+        setTableDataSlice(curTbl, curTopPrefixCount, cursor, cursor + mid);
+        setTableDataSlice(nxtTbl, 1, cursor + mid, cursor + mid + 1);
+        doc.saveAndClose();
+
+        file = DriveApp.getFileById(docId);
+        const probePages = countPdfPages(file.getAs("application/pdf"));
+        if (probePages <= currentPage + 1) {
+          bestK = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+
+      if (bestK === 0) bestK = 1;
+
+      doc = DocumentApp.openById(docId);
+      body = doc.getBody();
+      const finalizedCurTbl = body.getChild(curTableBodyIdx).asTable();
+      const finalizedNextTbl = body.getChild(curTableBodyIdx + 2).asTable();
+      setTableDataSlice(finalizedCurTbl, curTopPrefixCount, cursor, cursor + bestK);
+      cursor += bestK;
+      currentPage += 1;
+      curTableBodyIdx += 2;
+      curTopPrefixCount = 1;
+      setTableDataSlice(finalizedNextTbl, 1, cursor, totalData);
+      doc.saveAndClose();
+    }
+
+    doc = DocumentApp.openById(docId);
+    body = doc.getBody();
+    restoreTrailingSignature(body, curTableBodyIdx);
+    detachedState = false;
+    doc.saveAndClose();
+
+    Logger.log("Fallback pagination Lampiran selesai: " + (splitIter - 1) + " pemecahan halaman dengan header berulang.");
+    return DriveApp.getFileById(docId).getAs("application/pdf").setName(pdfTitle);
+  } catch (errPaginate) {
+    Logger.log("Peringatan paginateLampiranTableWithRepeatedHeaderFallback: " + errPaginate);
+    if (detachedState && restoreTrailingSignature && curTableBodyIdx >= 0) {
+      try {
+        const recDoc = DocumentApp.openById(docId);
+        const recBody = recDoc.getBody();
+        if (setTableDataSlice && cursor < totalData) {
+          const recTbl = recBody.getChild(curTableBodyIdx).asTable();
+          setTableDataSlice(recTbl, curTopPrefixCount, cursor, totalData);
+        }
+        restoreTrailingSignature(recBody, curTableBodyIdx);
+        recDoc.saveAndClose();
+      } catch (eRec) {}
+    }
+    return null;
+  }
 }
 
 
